@@ -13,11 +13,14 @@ try {
 
     $stop = ($req.id -eq 'restart') -or ($req.id -eq 'enabled' -and -not $req.value)
     $start = ($req.id -eq 'restart') -or ($req.id -eq 'enabled' -and $req.value)
+    $scale = $req.id -eq 'scale'
+    if ($scale -and -not $proc) { $start = $true }
     if ($stop -and $proc) { $proc | Stop-Process -Force; $proc | Wait-Process -Timeout 3 }
     if ($start) {
         # ShellExecute, so the app does not hold the overlay's pipe open.
         Start-Process $exe -WorkingDirectory (Split-Path $exe) -WindowStyle Minimized
-        Start-Sleep -Milliseconds 500
+        # Give it time to register its hotkey before we press it.
+        Start-Sleep -Milliseconds $(if ($scale) { 2500 } else { 500 })
     }
     $running = [bool](Get-Process LosslessScaling -ErrorAction SilentlyContinue)
     $status = if ($running) { 'running' } else { 'stopped' }
@@ -26,4 +29,10 @@ catch {
     $running = [bool](Get-Process LosslessScaling -ErrorAction SilentlyContinue)
     $status = 'failed (check path.txt)'
 }
-@{ enabled = $running; status = $status } | ConvertTo-Json -Compress
+$reply = @{ enabled = $running; status = $status }
+if ($req.id -eq 'scale' -and $running) {
+    # hotkey.txt overrides the Lossless Scaling default.
+    $reply.sendKeys = 'ctrl+alt+s'
+    if (Test-Path "$PSScriptRoot\hotkey.txt") { $reply.sendKeys = "$(Get-Content "$PSScriptRoot\hotkey.txt" -TotalCount 1)" }
+}
+$reply | ConvertTo-Json -Compress

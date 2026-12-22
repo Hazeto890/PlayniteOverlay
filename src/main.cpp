@@ -1,10 +1,12 @@
 // GameOverlay: controller-driven in-game menu. No injection, no runtime.
 #define NOMINMAX
+#define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <windowsx.h>
 #include <xinput.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#include <dwmapi.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include <shellapi.h>
@@ -73,7 +75,7 @@ static wstring wide(const std::string& s) {
 }
 
 // ---------- menu model ----------
-enum Kind { RESUME, VOLUME, EXITGAME, TOGGLE, BUTTON, QUIT };
+enum Kind { RESUME, VOLUME, EXITGAME, FORCEQUIT, TOGGLE, BUTTON, QUIT };
 struct Item { Kind kind; wstring label; std::string id; int addon = -1; bool on = false; };
 struct Addon { wstring dir, run, name, status; };
 
@@ -87,8 +89,7 @@ static wstring gameExe, message;
 static std::vector<Item> items;
 static std::vector<Addon> addons;
 static int sel, generation;
-static bool confirmExit, closing;
-static ULONGLONG closeStarted;
+static bool confirmExit;
 static float scale = 1;
 static ID2D1Factory* d2d;
 static IDWriteFactory* dw;
@@ -98,10 +99,11 @@ static HANDLE frozen;                    // suspended game process
 static bool leaving;                     // close once all buttons are released
 static int busy;                         // addon calls still running
 static int pxW, pxH;
-static int fadeDir;                      // 1 opening, -1 closing, 0 idle
-static ULONGLONG fadeStart;
-static bool fadeRefocus, animate = true;
-static float shown = 1;                  // 0 hidden .. 1 fully open
+static bool animate = true;
+static HWND back;                        // full-screen blur; `panel` is the menu
+static ID2D1HwndRenderTarget* backRt;
+static ID2D1Bitmap* backImage;
+static int monX, monY;
 
 typedef DWORD(WINAPI* PadFn)(DWORD, XINPUT_STATE*);
 static PadFn getPad;
@@ -157,6 +159,51 @@ static wstring baseDir() {
     wstring s = p;
     return s.substr(0, s.find_last_of(L'\\'));
 }
+static bool elevated() {
+    HANDLE token; TOKEN_ELEVATION e{}; DWORD n;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    GetTokenInformation(token, TokenElevation, &e, sizeof e, &n);
+    CloseHandle(token);
+    return e.TokenIsElevated != 0;
+}
+// Addons never get admin rights: when we are elevated, start them as a child of
+// Explorer, so they inherit its normal rights. Fails rather than run elevated.
+static BOOL startAddon(wstring& cmd, const wstring& dir, HANDLE in, HANDLE out, PROCESS_INFORMATION* pi) {
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof si.StartupInfo;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = in; si.StartupInfo.hStdOutput = out;
+    if (!elevated())
+        return CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                              nullptr, dir.c_str(), &si.StartupInfo, pi);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetShellWindow(), &pid);
+    HANDLE shell = pid ? OpenProcess(PROCESS_CREATE_PROCESS | PROCESS_DUP_HANDLE, FALSE, pid) : nullptr;
+    if (!shell) return FALSE;
+    HANDLE pipes[2] = {};               // the pipe ends, as handles inside Explorer
+    BOOL ok = DuplicateHandle(GetCurrentProcess(), in, shell, &pipes[0], 0, TRUE, DUPLICATE_SAME_ACCESS) &&
+              DuplicateHandle(GetCurrentProcess(), out, shell, &pipes[1], 0, TRUE, DUPLICATE_SAME_ACCESS);
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 2, 0, &size);
+    std::vector<char> buf(size);
+    si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)buf.data();
+    if (ok && InitializeProcThreadAttributeList(si.lpAttributeList, 2, 0, &size)) {
+        si.StartupInfo.cb = sizeof si;
+        si.StartupInfo.hStdInput = pipes[0]; si.StartupInfo.hStdOutput = pipes[1];
+        ok = UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+                                       &shell, sizeof shell, nullptr, nullptr) &&
+             UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                       pipes, sizeof pipes, nullptr, nullptr) &&
+             CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE,
+                            CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                            nullptr, dir.c_str(), &si.StartupInfo, pi);
+        DeleteProcThreadAttributeList(si.lpAttributeList);
+    } else ok = FALSE;
+    for (HANDLE h : pipes)
+        if (h) DuplicateHandle(shell, h, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+    CloseHandle(shell);
+    return ok;
+}
 // Runs the addon once: JSON request on stdin, JSON state on stdout.
 static std::string runAddon(const wstring& dir, const wstring& run, const std::string& request) {
     SECURITY_ATTRIBUTES sa{ sizeof sa, nullptr, TRUE };
@@ -169,12 +216,8 @@ static std::string runAddon(const wstring& dir, const wstring& run, const std::s
     wstring cmd = run.size() > 4 && !_wcsicmp(run.c_str() + run.size() - 4, L".ps1")
         ? L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + full + L"\""
         : L"\"" + full + L"\"";
-    STARTUPINFOW si{}; si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = inR; si.hStdOutput = outW; si.hStdError = nullptr;
     PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                             nullptr, dir.c_str(), &si, &pi);
+    BOOL ok = startAddon(cmd, dir, inR, outW, &pi);
     CloseHandle(inR); CloseHandle(outW);
     std::string out;
     if (ok) {
@@ -350,12 +393,9 @@ static void paint() {
     rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, .35f), &shade);
     rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, .45f), &glass);
     rt->FillRectangle(D2D1::RectF(0, 0, fullW, fullH), shade);
-    float edge = W * shown;
-    rt->FillRectangle(D2D1::RectF(0, 0, edge, fullH), glass);
+    rt->FillRectangle(D2D1::RectF(0, 0, W, fullH), glass);
     if (shade) shade->Release();
     if (glass) glass->Release();
-    rt->SetTransform(D2D1::Matrix3x2F::Translation((shown - 1) * W, 0) *
-                     D2D1::Matrix3x2F::Scale(scale, scale));
     SYSTEMTIME t; GetLocalTime(&t);
     wchar_t clock[8]; wsprintfW(clock, L"%02d:%02d", t.wHour, t.wMinute);
     draw(clock, title, white, 30, 30);
@@ -367,8 +407,7 @@ static void paint() {
         wstring label = it.label;
         if (it.addon >= 0) label = addons[it.addon].name + L": " + label;
         if (it.kind == TOGGLE) label += it.on ? L"   [ON]" : L"   [OFF]";
-        if (it.kind == EXITGAME && confirmExit) label = L"Press again to exit";
-        if (it.kind == EXITGAME && closing) label = L"Closing...";
+        if (i == sel && confirmExit) label = L"Press again to confirm";
         draw(label, text, white, 30, y + 9);
         if (it.kind == VOLUME) {
             int v = std::max(0, volume(0));
@@ -381,7 +420,7 @@ static void paint() {
     }
     float y = TOP + items.size() * ROW + 16;
     draw(message, small, white, 30, y);
-    if (GetForegroundWindow() != panel && !closing)
+    if (GetForegroundWindow() != panel)
         draw(L"No focus: the game still gets input. Click here.", small, white, 30, y += 24);
     for (int i = 0; i < (int)addons.size(); i++)
         if (!addons[i].status.empty())
@@ -392,46 +431,74 @@ static void paint() {
         if (u) u->Release();
 }
 
+// Both windows are painted once; the animation only moves and fades them,
+// so the compositor does the work and no frame is redrawn.
+static void place(float v) {             // 0 hidden .. 1 open
+    int slide = (int)((1 - v) * W * scale * .4f);
+    SetWindowPos(panel, nullptr, monX - slide, monY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetLayeredWindowAttributes(back, 0, (BYTE)(255 * v), LWA_ALPHA);
+    SetLayeredWindowAttributes(panel, 0, (BYTE)(255 * v), LWA_ALPHA);
+}
+static void slideOverlay(bool in) {
+    if (animate) {
+        LARGE_INTEGER freq, start, now;  // GetTickCount is too coarse for frames
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&start);
+        const float ms = in ? 140.f : 110.f;
+        for (;;) {
+            if (DwmFlush() != S_OK) Sleep(8);      // one step per screen refresh
+            QueryPerformanceCounter(&now);
+            float t = std::min(1.f, (now.QuadPart - start.QuadPart) * 1000.f / freq.QuadPart / ms);
+            float left = in ? 1 - t : t;
+            place(1 - left * left * left);         // cubic ease
+            if (t >= 1) break;
+        }
+    }
+    place(in ? 1.f : 0.f);
+}
 static void destroyOverlay(bool refocus) {
     if (!panel) return;
-    KillTimer(host, 3);
-    fadeDir = 0;
     thaw();                              // resume before handing focus back
     if (refocus && IsWindow(game)) SetForegroundWindow(game);
     HWND p = panel; panel = nullptr;
     leaving = false;
     if (backdrop) { backdrop->Release(); backdrop = nullptr; }
+    if (backImage) { backImage->Release(); backImage = nullptr; }
     if (rt) { rt->Release(); rt = nullptr; }
+    if (backRt) { backRt->Release(); backRt = nullptr; }
     if (d2d) { d2d->Release(); d2d = nullptr; }
     if (dw) { dw->Release(); dw = nullptr; }
     DestroyWindow(p);
+    DestroyWindow(back); back = nullptr;
     generation++;
-    SetTimer(host, 1, 100, nullptr);
-}
-
-static void startFade(int dir) {
-    fadeDir = dir;
-    fadeStart = GetTickCount64();
-    SetTimer(host, 3, 15, nullptr);
-}
-static void fadeStep() {
-    if (!panel || !fadeDir) { KillTimer(host, 3); return; }
-    float t = animate ? std::min(1.f, (GetTickCount64() - fadeStart) / 160.f) : 1.f;
-    float v = fadeDir > 0 ? t : 1 - t;
-    shown = 1 - (1 - v) * (1 - v);       // ease out
-    SetLayeredWindowAttributes(panel, 0, (BYTE)(255 * shown), LWA_ALPHA);
-    InvalidateRect(panel, nullptr, FALSE);
-    UpdateWindow(panel);
-    if (t < 1) return;
-    KillTimer(host, 3);
-    if (fadeDir < 0) destroyOverlay(fadeRefocus);
-    else fadeDir = 0;
+    SetTimer(host, 1, 30, nullptr);
 }
 static void closeOverlay(bool refocus) {
-    if (!panel || fadeDir < 0) return;
-    if (!refocus) { destroyOverlay(false); return; }
-    fadeRefocus = true;
-    startFade(-1);
+    if (!panel) return;
+    if (refocus) slideOverlay(false);
+    destroyOverlay(refocus);
+}
+
+static void paintBack() {
+    if (!backRt) return;
+    backRt->BeginDraw();
+    backRt->Clear(D2D1::ColorF(.07f, .07f, .08f));
+    D2D1_SIZE_F size = backRt->GetSize();
+    if (backImage)
+        backRt->DrawBitmap(backImage, D2D1::RectF(0, 0, size.width, size.height), 1,
+                           D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    ID2D1SolidColorBrush* shade = nullptr;
+    backRt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, .35f), &shade);
+    if (shade) {
+        backRt->FillRectangle(D2D1::RectF(0, 0, size.width, size.height), shade);
+        shade->Release();
+    }
+    backRt->EndDraw();
+}
+static LRESULT CALLBACK backProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_ERASEBKGND) return 1;
+    if (m == WM_PAINT) { PAINTSTRUCT ps; BeginPaint(w, &ps); paintBack(); EndPaint(w, &ps); return 0; }
+    return DefWindowProcW(w, m, wp, lp);
 }
 
 static void openOverlay() {
@@ -439,11 +506,12 @@ static void openOverlay() {
     gamePid = 0;
     GetWindowThreadProcessId(game, &gamePid);
     gameExe = exeName(gamePid);
-    items = { { RESUME, L"Resume" }, { VOLUME, L"Volume" }, { EXITGAME, L"Exit game" } };
-    if (!closable()) items.pop_back();
+    items = { { RESUME, L"Resume" }, { VOLUME, L"Volume" }, { EXITGAME, L"Exit game (Alt+F4)" },
+              { FORCEQUIT, L"Force quit" } };
+    if (!closable()) items.resize(2);
     loadAddons();
     items.push_back({ QUIT, L"Quit overlay helper" });
-    sel = 0; confirmExit = closing = false; message.clear(); generation++;
+    sel = 0; confirmExit = false; message.clear(); generation++;
 
     MONITORINFO mi{ sizeof mi };
     GetMonitorInfoW(MonitorFromWindow(game, MONITOR_DEFAULTTOPRIMARY), &mi);
@@ -452,27 +520,32 @@ static void openOverlay() {
     pxW = mi.rcMonitor.right - mi.rcMonitor.left;
     pxH = h;
     std::vector<DWORD> snap = snapshot(mi.rcMonitor);   // before our window covers it
-    panel = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, L"OvPanel", L"Overlay",
-                            WS_POPUP, mi.rcMonitor.left, mi.rcMonitor.top, pxW, pxH,
-                            nullptr, nullptr, inst, nullptr);
+    monX = mi.rcMonitor.left;
+    monY = mi.rcMonitor.top;
+    const DWORD ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+    back = CreateWindowExW(ex | WS_EX_NOACTIVATE, L"OvBack", L"", WS_POPUP, monX, monY, pxW, pxH,
+                           nullptr, nullptr, inst, nullptr);
+    panel = CreateWindowExW(ex, L"OvPanel", L"Overlay", WS_POPUP, monX, monY, (int)(W * scale), pxH,
+                            back, nullptr, inst, nullptr);   // owned: always above `back`
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d);
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&dw);
-    RECT rc; GetClientRect(panel, &rc);
-    // Software rendering: a small static menu needs no GPU memory of its own.
-    if (d2d)
-        d2d->CreateHwndRenderTarget(
-            D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1::PixelFormat(), 96, 96),
-            D2D1::HwndRenderTargetProperties(panel, D2D1::SizeU(rc.right, rc.bottom)), &rt);
-    if (rt)
-        rt->CreateBitmap(D2D1::SizeU(BW, BH), snap.data(), BW * 4,
-                         D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
-                                                                  D2D1_ALPHA_MODE_IGNORE)), &backdrop);
+    auto target = [&](HWND w, ID2D1HwndRenderTarget** t, ID2D1Bitmap** image) {
+        RECT rc; GetClientRect(w, &rc);
+        if (!d2d || FAILED(d2d->CreateHwndRenderTarget(
+                D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1::PixelFormat(), 96, 96),
+                D2D1::HwndRenderTargetProperties(w, D2D1::SizeU(rc.right, rc.bottom)), t))) return;
+        (*t)->CreateBitmap(D2D1::SizeU(BW, BH), snap.data(), BW * 4,
+                           D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                                                                    D2D1_ALPHA_MODE_IGNORE)), image);
+    };
+    target(back, &backRt, &backImage);
+    target(panel, &rt, &backdrop);
     animate = GetPrivateProfileIntW(L"ui", L"animate", 1, (baseDir() + L"\\settings.ini").c_str()) != 0;
-    // Paint while fully transparent, so no unpainted frame is ever visible.
-    shown = 0;
-    fadeDir = 0;
-    SetLayeredWindowAttributes(panel, 0, 0, LWA_ALPHA);
+    // Paint both while fully transparent, then only move and fade them.
+    place(0);
+    ShowWindow(back, SW_SHOWNOACTIVATE);
     ShowWindow(panel, SW_SHOW);
+    UpdateWindow(back);
     UpdateWindow(panel);
     // Take focus without attaching to the game's thread. If Windows refuses,
     // an empty mouse event makes us the last input source; then try again.
@@ -485,32 +558,71 @@ static void openOverlay() {
     freeze();                            // only after the focus change is done
     SetTimer(host, 1, 33, nullptr);
     for (int i = 0; i < (int)addons.size(); i++) callAddon(i, "state", false);
-    startFade(1);
+    slideOverlay(true);
 }
 
 static void redraw() { if (panel) InvalidateRect(panel, nullptr, FALSE); }
 
+// Keys go to whatever has focus, so send them only once the game really does.
+static void sendKeys(const std::vector<WORD>& keys) {
+    for (int i = 0; i < 25 && GetForegroundWindow() != game; i++) Sleep(20);
+    if (keys.empty() || GetForegroundWindow() != game) { MessageBeep(MB_ICONWARNING); return; }
+    std::vector<INPUT> in(keys.size() * 2);
+    for (size_t i = 0; i < in.size(); i++) {
+        bool up = i >= keys.size();
+        WORD vk = keys[up ? in.size() - 1 - i : i];   // release in reverse order
+        in[i].type = INPUT_KEYBOARD;
+        in[i].ki.wVk = vk;
+        in[i].ki.wScan = (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        if (up) in[i].ki.dwFlags = KEYEVENTF_KEYUP;
+    }
+    SendInput((UINT)keys.size(), in.data(), sizeof(INPUT));
+    Sleep(60);                           // some programs poll the keyboard
+    SendInput((UINT)keys.size(), in.data() + keys.size(), sizeof(INPUT));
+}
+// "ctrl+alt+s" to key codes; empty if any part is unknown.
+static std::vector<WORD> parseKeys(const std::string& text) {
+    std::vector<WORD> keys;
+    std::string part;
+    for (char c : text + "+") {
+        if (c != '+') { if (c != ' ') part += (char)tolower((unsigned char)c); continue; }
+        WORD vk = 0;
+        if (part == "ctrl") vk = VK_CONTROL;
+        else if (part == "alt") vk = VK_MENU;
+        else if (part == "shift") vk = VK_SHIFT;
+        else if (part == "win") vk = VK_LWIN;
+        else if (part.size() == 1 && isalnum((unsigned char)part[0])) vk = (WORD)toupper((unsigned char)part[0]);
+        else if (part.size() > 1 && part[0] == 'f') {
+            int n = atoi(part.c_str() + 1);
+            if (n >= 1 && n <= 24) vk = (WORD)(VK_F1 + n - 1);
+        }
+        if (!vk) return {};
+        keys.push_back(vk);
+        part.clear();
+    }
+    return keys;
+}
+
 static void activate() {
-    if (fadeDir < 0) return;
     Item& it = items[sel];
-    if (it.kind != EXITGAME) confirmExit = false;
+    if (it.kind != EXITGAME && it.kind != FORCEQUIT) confirmExit = false;
     switch (it.kind) {
     case RESUME: closeOverlay(true); return;
     case QUIT: destroyOverlay(true); DestroyWindow(host); return;
     case EXITGAME:
-        if (closing) {
-            if (GetTickCount64() - closeStarted < 5000) break;
-            HANDLE p = OpenProcess(PROCESS_TERMINATE, FALSE, gamePid);
-            if (p) { TerminateProcess(p, 1); CloseHandle(p); closeOverlay(false); return; }
-            message = L"Cannot force close (game may run as admin).";
-        } else if (!confirmExit) {
-            confirmExit = true;
-        } else {
-            closing = true; confirmExit = false; closeStarted = GetTickCount64();
-            thaw();                      // a suspended game cannot close itself
-            if (!PostMessageW(game, WM_CLOSE, 0, 0)) message = L"Cannot close (game may run as admin).";
-        }
+        if (!confirmExit) { confirmExit = true; break; }
+        closeOverlay(true);
+        sendKeys({ VK_MENU, VK_F4 });
+        return;
+    case FORCEQUIT: {
+        if (!confirmExit) { confirmExit = true; break; }
+        HANDLE p = OpenProcess(PROCESS_TERMINATE, FALSE, gamePid);
+        bool done = p && TerminateProcess(p, 1);
+        if (p) CloseHandle(p);
+        if (done) { closeOverlay(false); return; }
+        message = L"Cannot force quit this game.";
         break;
+    }
     case TOGGLE: callAddon(it.addon, it.id, !it.on); break;
     case BUTTON: callAddon(it.addon, it.id, true); break;
     default: break;
@@ -566,16 +678,6 @@ static void poll() {
     // Resume only after release, so the closing press never reaches the game.
     if (leaving && !anyHeld) { closeOverlay(true); return; }
     if (panel) {
-        if (closing) {
-            HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, gamePid);
-            bool gone = !IsWindow(game) || (p && WaitForSingleObject(p, 0) == WAIT_OBJECT_0);
-            if (p) CloseHandle(p);
-            if (gone) { closeOverlay(false); return; }
-            if (GetTickCount64() - closeStarted >= 5000 && message.empty()) {
-                message = L"Still open. B returns to it; select Closing... to force quit.";
-                redraw();
-            }
-        }
         if (ticks % 300 == 0) redraw();   // clock
     }
 }
@@ -620,8 +722,7 @@ static LRESULT CALLBACK panelProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
 static LRESULT CALLBACK hostProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
     case WM_TIMER:
-        if (wp == 3) fadeStep();
-        else if (wp == 2) {
+        if (wp == 2) {
             KillTimer(w, 2);
             DWORD pid = 0;
             GetWindowThreadProcessId(GetForegroundWindow(), &pid);
@@ -639,6 +740,12 @@ static LRESULT CALLBACK hostProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 if (it.addon == r->addon && it.kind == TOGGLE && !j[it.id.c_str()].s.empty())
                     it.on = j[it.id.c_str()].s == "true";
             redraw();
+            // An addon may ask for a hotkey to be pressed in the game.
+            std::string hotkey = j["sendKeys"].s;
+            if (!hotkey.empty()) {
+                closeOverlay(true);
+                sendKeys(parseKeys(hotkey));
+            }
         }
         delete r;
         return 0;
@@ -649,6 +756,14 @@ static LRESULT CALLBACK hostProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
+    // Admin rights let Alt+F4 reach games that run as admin.
+    if (!elevated() &&
+        GetPrivateProfileIntW(L"system", L"admin", 1, (baseDir() + L"\\settings.ini").c_str())) {
+        wchar_t self[MAX_PATH];
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        // If the prompt is declined, carry on without admin rights.
+        if ((INT_PTR)ShellExecuteW(nullptr, L"runas", self, nullptr, nullptr, SW_SHOWNORMAL) > 32) return 0;
+    }
     CreateMutexW(nullptr, TRUE, L"GameOverlayHelper");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     inst = h;
@@ -669,9 +784,11 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     wc.lpfnWndProc = panelProc; wc.lpszClassName = L"OvPanel";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
+    wc.lpfnWndProc = backProc; wc.lpszClassName = L"OvBack";
+    RegisterClassW(&wc);
     host = CreateWindowExW(0, L"OvHost", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, h, nullptr);
     RegisterHotKey(host, 1, MOD_CONTROL | MOD_SHIFT, 'O');
-    SetTimer(host, 1, 100, nullptr);
+    SetTimer(host, 1, 30, nullptr);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     CoUninitialize();

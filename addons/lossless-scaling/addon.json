@@ -3,6 +3,7 @@
   "run": "addon.ps1",
   "games": [],
   "controls": [
+    { "type": "button", "id": "scale", "label": "Scale on/off" },
     { "type": "toggle", "id": "enabled", "label": "App running" },
     { "type": "button", "id": "restart", "label": "Restart" }
   ]
