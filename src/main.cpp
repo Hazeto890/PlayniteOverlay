@@ -548,11 +548,13 @@ static void openOverlay() {
     UpdateWindow(back);
     UpdateWindow(panel);
     // Take focus without attaching to the game's thread. If Windows refuses,
-    // an empty mouse event makes us the last input source; then try again.
+    // tapping an unused key code makes us the last input source; try again.
     if (!SetForegroundWindow(panel)) {
-        INPUT none{};
-        none.type = INPUT_MOUSE;
-        SendInput(1, &none, sizeof none);
+        INPUT tap[2] = {};
+        tap[0].type = tap[1].type = INPUT_KEYBOARD;
+        tap[0].ki.wVk = tap[1].ki.wVk = 0xE8;     // unassigned: no program reacts
+        tap[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(2, tap, sizeof(INPUT));
         SetForegroundWindow(panel);
     }
     freeze();                            // only after the focus change is done
@@ -765,7 +767,7 @@ static LRESULT CALLBACK hostProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     // Admin rights let Alt+F4 reach games that run as admin.
     if (!elevated() &&
-        GetPrivateProfileIntW(L"system", L"admin", 1, (baseDir() + L"\\settings.ini").c_str())) {
+        GetPrivateProfileIntW(L"system", L"admin", 0, (baseDir() + L"\\settings.ini").c_str())) {
         wchar_t self[MAX_PATH];
         GetModuleFileNameW(nullptr, self, MAX_PATH);
         // If the prompt is declined, carry on without admin rights.
