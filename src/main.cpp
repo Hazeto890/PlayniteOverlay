@@ -93,6 +93,17 @@ static float scale = 1;
 static ID2D1Factory* d2d;
 static IDWriteFactory* dw;
 static ID2D1HwndRenderTarget* rt;
+static ID2D1Bitmap* backdrop;
+static HANDLE frozen;                    // suspended game process
+static bool leaving;                     // close once all buttons are released
+static int busy;                         // addon calls still running
+static int pxW, pxH;
+
+typedef DWORD(WINAPI* PadFn)(DWORD, XINPUT_STATE*);
+static PadFn getPad;
+static const WORD GUIDE = 0x0400;
+typedef LONG(NTAPI* ProcFn)(HANDLE);
+static ProcFn suspendProc, resumeProc;
 
 // ---------- volume ----------
 static IAudioEndpointVolume* endpoint() {
@@ -118,6 +129,13 @@ static int volume(int delta) {
     }
     v->Release();
     return (int)(level * 100 + .5f);
+}
+
+static void setVolume(float level) {
+    IAudioEndpointVolume* v = endpoint();
+    if (!v) return;
+    v->SetMasterVolumeLevelScalar(std::min(1.f, std::max(0.f, level)), nullptr);
+    v->Release();
 }
 
 // ---------- addons ----------
@@ -180,6 +198,7 @@ static std::string runAddon(const wstring& dir, const wstring& run, const std::s
 static void callAddon(int index, const std::string& id, bool value) {
     Addon& a = addons[index];
     a.status = L"working...";
+    busy++;
     std::string req = "{\"id\":\"" + id + "\",\"value\":" + (value ? "true" : "false") + "}\n";
     std::thread([=, dir = a.dir, run = a.run, gen = generation] {
         Reply* r = new Reply{ gen, index, runAddon(dir, run, req) };
@@ -228,8 +247,75 @@ static bool closable() {
            gameExe.find(L"playnite") == wstring::npos;
 }
 
+// ---------- input mode (settings.ini, re-read on every open) ----------
+// focus: only take window focus (default). pause: also suspend the game.
+static bool wantsPause() {
+    wstring ini = baseDir() + L"\\settings.ini";
+    wchar_t mode[16], list[2048];
+    GetPrivateProfileStringW(L"input", L"mode", L"focus", mode, 16, ini.c_str());
+    if (!_wcsicmp(mode, L"pause")) return true;
+    GetPrivateProfileStringW(L"input", L"pause_games", L"", list, 2048, ini.c_str());
+    CharLowerW(list);
+    wstring all = L"," + wstring(list) + L",";
+    all.erase(std::remove(all.begin(), all.end(), L' '), all.end());
+    wstring name = gameExe;
+    name.erase(std::remove(name.begin(), name.end(), L' '), name.end());
+    return all.find(L"," + name + L",") != wstring::npos;
+}
+static void thaw() {
+    if (!frozen) return;
+    resumeProc(frozen);
+    CloseHandle(frozen);
+    frozen = nullptr;
+}
+static void freeze() {
+    if (!wantsPause() || !closable() || !suspendProc || !resumeProc) return;
+    frozen = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, gamePid);
+    if (frozen && suspendProc(frozen) < 0) { CloseHandle(frozen); frozen = nullptr; }
+}
+static LONG WINAPI onCrash(EXCEPTION_POINTERS*) { thaw(); return EXCEPTION_CONTINUE_SEARCH; }
+
+// ---------- blurred backdrop: one tiny snapshot, stretched ----------
+static const int BW = 160, BH = 90, BR = 3;
+static void blurPass(std::vector<DWORD>& img, bool horizontal) {
+    std::vector<DWORD> src = img;
+    for (int y = 0; y < BH; y++)
+        for (int x = 0; x < BW; x++) {
+            int r = 0, g = 0, b = 0;
+            for (int k = -BR; k <= BR; k++) {
+                int sx = horizontal ? std::min(BW - 1, std::max(0, x + k)) : x;
+                int sy = horizontal ? y : std::min(BH - 1, std::max(0, y + k));
+                DWORD c = src[sy * BW + sx];
+                r += (c >> 16) & 255; g += (c >> 8) & 255; b += c & 255;
+            }
+            const int n = BR * 2 + 1;
+            img[y * BW + x] = 0xFF000000 | (r / n) << 16 | (g / n) << 8 | (b / n);
+        }
+}
+static std::vector<DWORD> snapshot(const RECT& m) {
+    std::vector<DWORD> img(BW * BH, 0xFF121214);
+    BITMAPINFO bi{};
+    bi.bmiHeader = { sizeof(BITMAPINFOHEADER), BW, -BH, 1, 32, BI_RGB };
+    void* bits = nullptr;
+    HDC screen = GetDC(nullptr), mem = CreateCompatibleDC(screen);
+    HBITMAP bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (bmp) {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        SetStretchBltMode(mem, HALFTONE);
+        if (StretchBlt(mem, 0, 0, BW, BH, screen, m.left, m.top, m.right - m.left, m.bottom - m.top, SRCCOPY)) {
+            GdiFlush();
+            memcpy(img.data(), bits, img.size() * 4);
+        }
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+    }
+    DeleteDC(mem); ReleaseDC(nullptr, screen);
+    for (int i = 0; i < 2; i++) { blurPass(img, true); blurPass(img, false); }
+    return img;
+}
+
 // ---------- overlay window ----------
-static const float W = 460, ROW = 52, TOP = 110;
+static const float W = 460, ROW = 52, TOP = 110, SL = 130, SR = 370;
 static void paint() {
     if (!rt) return;
     ID2D1SolidColorBrush *white = nullptr, *dim = nullptr, *sell = nullptr;
@@ -252,24 +338,44 @@ static void paint() {
     rt->BeginDraw();
     rt->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
     rt->Clear(D2D1::ColorF(.07f, .07f, .08f));
+    float fullW = pxW / scale, fullH = pxH / scale;
+    if (backdrop)
+        rt->DrawBitmap(backdrop, D2D1::RectF(0, 0, fullW, fullH), 1,
+                       D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    ID2D1SolidColorBrush *shade = nullptr, *glass = nullptr;
+    rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, .35f), &shade);
+    rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, .45f), &glass);
+    rt->FillRectangle(D2D1::RectF(0, 0, fullW, fullH), shade);
+    rt->FillRectangle(D2D1::RectF(0, 0, W, fullH), glass);
+    if (shade) shade->Release();
+    if (glass) glass->Release();
     SYSTEMTIME t; GetLocalTime(&t);
     wchar_t clock[8]; wsprintfW(clock, L"%02d:%02d", t.wHour, t.wMinute);
     draw(clock, title, white, 30, 30);
-    draw(gameExe, small, dim, 30, 72);
+    draw(gameExe + (frozen ? L"  (paused)" : L""), small, dim, 30, 72);
     for (int i = 0; i < (int)items.size(); i++) {
         const Item& it = items[i];
         float y = TOP + i * ROW;
         if (i == sel) rt->FillRectangle(D2D1::RectF(16, y, W - 16, y + ROW - 6), sell);
         wstring label = it.label;
         if (it.addon >= 0) label = addons[it.addon].name + L": " + label;
-        if (it.kind == VOLUME) label += L"   < " + std::to_wstring(volume(0)) + L"% >";
         if (it.kind == TOGGLE) label += it.on ? L"   [ON]" : L"   [OFF]";
         if (it.kind == EXITGAME && confirmExit) label = L"Press again to exit";
         if (it.kind == EXITGAME && closing) label = L"Closing...";
         draw(label, text, white, 30, y + 9);
+        if (it.kind == VOLUME) {
+            int v = std::max(0, volume(0));
+            float x = SL + (SR - SL) * v / 100.f, mid = y + 23;
+            rt->FillRoundedRectangle({ D2D1::RectF(SL, mid - 3, SR, mid + 3), 3, 3 }, dim);
+            rt->FillRoundedRectangle({ D2D1::RectF(SL, mid - 3, x, mid + 3), 3, 3 }, white);
+            rt->FillEllipse({ { x, mid }, 9, 9 }, white);
+            draw(std::to_wstring(v) + L"%", small, white, SR + 16, y + 13);
+        }
     }
     float y = TOP + items.size() * ROW + 16;
     draw(message, small, white, 30, y);
+    if (GetForegroundWindow() != panel && !closing)
+        draw(L"No focus: the game still gets input. Click here.", small, white, 30, y += 24);
     for (int i = 0; i < (int)addons.size(); i++)
         if (!addons[i].status.empty())
             draw(addons[i].name + L": " + addons[i].status, small, dim, 30, y += 24);
@@ -282,6 +388,9 @@ static void paint() {
 static void closeOverlay(bool refocus) {
     if (!panel) return;
     HWND p = panel; panel = nullptr;
+    leaving = false;
+    thaw();                              // resume before handing focus back
+    if (backdrop) { backdrop->Release(); backdrop = nullptr; }
     if (rt) { rt->Release(); rt = nullptr; }
     if (d2d) { d2d->Release(); d2d = nullptr; }
     if (dw) { dw->Release(); dw = nullptr; }
@@ -306,10 +415,12 @@ static void openOverlay() {
     GetMonitorInfoW(MonitorFromWindow(game, MONITOR_DEFAULTTOPRIMARY), &mi);
     int h = mi.rcMonitor.bottom - mi.rcMonitor.top;
     scale = h / 1080.f;
-    panel = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, L"OvPanel", L"Overlay",
-                            WS_POPUP, mi.rcMonitor.left, mi.rcMonitor.top, (int)(W * scale), h,
+    pxW = mi.rcMonitor.right - mi.rcMonitor.left;
+    pxH = h;
+    std::vector<DWORD> snap = snapshot(mi.rcMonitor);   // before our window covers it
+    panel = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"OvPanel", L"Overlay",
+                            WS_POPUP, mi.rcMonitor.left, mi.rcMonitor.top, pxW, pxH,
                             nullptr, nullptr, inst, nullptr);
-    SetLayeredWindowAttributes(panel, 0, 240, LWA_ALPHA);
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d);
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&dw);
     RECT rc; GetClientRect(panel, &rc);
@@ -318,12 +429,20 @@ static void openOverlay() {
         d2d->CreateHwndRenderTarget(
             D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1::PixelFormat(), 96, 96),
             D2D1::HwndRenderTargetProperties(panel, D2D1::SizeU(rc.right, rc.bottom)), &rt);
+    if (rt)
+        rt->CreateBitmap(D2D1::SizeU(BW, BH), snap.data(), BW * 4,
+                         D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                                                                  D2D1_ALPHA_MODE_IGNORE)), &backdrop);
     ShowWindow(panel, SW_SHOW);
-    // Borrow the game's input queue so Windows lets us take focus.
-    DWORD other = GetWindowThreadProcessId(game, nullptr), me = GetCurrentThreadId();
-    AttachThreadInput(me, other, TRUE);
-    SetForegroundWindow(panel);
-    AttachThreadInput(me, other, FALSE);
+    // Take focus without attaching to the game's thread. If Windows refuses,
+    // an empty mouse event makes us the last input source; then try again.
+    if (!SetForegroundWindow(panel)) {
+        INPUT none{};
+        none.type = INPUT_MOUSE;
+        SendInput(1, &none, sizeof none);
+        SetForegroundWindow(panel);
+    }
+    freeze();                            // only after the focus change is done
     SetTimer(host, 1, 33, nullptr);
     for (int i = 0; i < (int)addons.size(); i++) callAddon(i, "state", false);
 }
@@ -346,6 +465,7 @@ static void activate() {
             confirmExit = true;
         } else {
             closing = true; confirmExit = false; closeStarted = GetTickCount64();
+            thaw();                      // a suspended game cannot close itself
             if (!PostMessageW(game, WM_CLOSE, 0, 0)) message = L"Cannot close (game may run as admin).";
         }
         break;
@@ -369,29 +489,40 @@ static void poll() {
     static DWORD retry[4];
     static int ticks;
     ticks++;
+    bool anyHeld = false;
     for (DWORD i = 0; i < 4; i++) {
         // Querying empty slots is slow, so retry those rarely.
         if (retry[i]) { retry[i]--; continue; }
-        XINPUT_STATE s{};
-        if (XInputGetState(i, &s) != ERROR_SUCCESS) { retry[i] = 40; last[i] = 0; continue; }
-        WORD b = s.Gamepad.wButtons;
-        if (s.Gamepad.sThumbLY > 20000) b |= XINPUT_GAMEPAD_DPAD_UP;
-        if (s.Gamepad.sThumbLY < -20000) b |= XINPUT_GAMEPAD_DPAD_DOWN;
-        if (s.Gamepad.sThumbLX < -20000) b |= XINPUT_GAMEPAD_DPAD_LEFT;
-        if (s.Gamepad.sThumbLX > 20000) b |= XINPUT_GAMEPAD_DPAD_RIGHT;
+        struct { XINPUT_STATE s; DWORD spare; } st{};
+        if (getPad(i, &st.s) != ERROR_SUCCESS) { retry[i] = 40; last[i] = 0; continue; }
+        const XINPUT_GAMEPAD& g = st.s.Gamepad;
+        WORD b = g.wButtons;
+        if (b) anyHeld = true;
+        if (g.sThumbLY > 20000) b |= XINPUT_GAMEPAD_DPAD_UP;
+        if (g.sThumbLY < -20000) b |= XINPUT_GAMEPAD_DPAD_DOWN;
+        if (g.sThumbLX < -20000) b |= XINPUT_GAMEPAD_DPAD_LEFT;
+        if (g.sThumbLX > 20000) b |= XINPUT_GAMEPAD_DPAD_RIGHT;
         WORD down = b & ~last[i];
         const WORD combo = XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START;
-        bool comboNow = (b & combo) == combo && (down & combo);
+        bool toggle = (down & GUIDE) || ((b & combo) == combo && (down & combo));
         last[i] = b;
-        if (comboNow) { panel ? closeOverlay(true) : openOverlay(); return; }
-        if (!panel) continue;
+        if (toggle) {
+            if (panel) leaving = true; else openOverlay();
+            return;
+        }
+        if (!panel || leaving) continue;
         if (down & XINPUT_GAMEPAD_DPAD_UP) move(-1);
         if (down & XINPUT_GAMEPAD_DPAD_DOWN) move(1);
         if (down & XINPUT_GAMEPAD_DPAD_LEFT) adjust(-1);
         if (down & XINPUT_GAMEPAD_DPAD_RIGHT) adjust(1);
-        if (down & XINPUT_GAMEPAD_B) { closeOverlay(true); return; }
-        if (down & XINPUT_GAMEPAD_A) { activate(); return; }
+        if (down & XINPUT_GAMEPAD_B) leaving = true;
+        if (down & XINPUT_GAMEPAD_A) {
+            if (items[sel].kind == RESUME) leaving = true;
+            else { activate(); return; }
+        }
     }
+    // Resume only after release, so the closing press never reaches the game.
+    if (leaving && !anyHeld) { closeOverlay(true); return; }
     if (panel) {
         if (closing) {
             HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, gamePid);
@@ -399,7 +530,7 @@ static void poll() {
             if (p) CloseHandle(p);
             if (gone) { closeOverlay(false); return; }
             if (GetTickCount64() - closeStarted >= 5000 && message.empty()) {
-                message = L"Still open. Select Closing... to force (unsaved data is lost).";
+                message = L"Still open. B returns to it; select Closing... to force quit.";
                 redraw();
             }
         }
@@ -419,22 +550,44 @@ static LRESULT CALLBACK panelProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         else if (wp == VK_RETURN) activate();
         else if (wp == VK_ESCAPE) closeOverlay(true);
         return 0;
+    case WM_LBUTTONDOWN:
+    case WM_MOUSEMOVE:
     case WM_LBUTTONUP: {
-        float y = GET_Y_LPARAM(lp) / scale;
+        float x = GET_X_LPARAM(lp) / scale, y = GET_Y_LPARAM(lp) / scale;
         int i = (int)((y - TOP) / ROW);
-        if (panel && y >= TOP && i < (int)items.size()) { sel = i; activate(); }
+        if (!panel || x > W || y < TOP || i >= (int)items.size()) return 0;
+        if (items[i].kind == VOLUME) {
+            if (m == WM_LBUTTONDOWN || (m == WM_MOUSEMOVE && (wp & MK_LBUTTON))) {
+                sel = i; setVolume((x - SL) / (SR - SL)); redraw();
+            }
+        } else if (m == WM_LBUTTONUP) { sel = i; activate(); }
         return 0;
     }
+    case WM_ACTIVATE:
+        InvalidateRect(w, nullptr, FALSE);   // update the focus warning
+        break;
+    case WM_ACTIVATEAPP:
+        // Alt-Tab away: never leave the game suspended behind the user's back.
+        if (!wp && panel == w) SetTimer(host, 2, 400, nullptr);
+        return 0;
     case WM_CLOSE: closeOverlay(true); return 0;
     }
     return DefWindowProcW(w, m, wp, lp);
 }
 static LRESULT CALLBACK hostProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
-    case WM_TIMER: poll(); return 0;
+    case WM_TIMER:
+        if (wp == 2) {
+            KillTimer(w, 2);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+            if (panel && pid != GetCurrentProcessId() && !busy) closeOverlay(false);
+        } else poll();
+        return 0;
     case WM_HOTKEY: panel ? closeOverlay(true) : openOverlay(); return 0;
     case WM_ADDON: {
         Reply* r = (Reply*)lp;
+        busy--;
         if (panel && r->generation == generation) {
             Json j = parseJson(r->out);
             addons[r->addon].status = j.o.empty() ? L"no reply" : wide(j["status"].s);
@@ -446,7 +599,7 @@ static LRESULT CALLBACK hostProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         delete r;
         return 0;
     }
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_DESTROY: thaw(); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(w, m, wp, lp);
 }
@@ -456,6 +609,14 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     inst = h;
     SetProcessDPIAware();
+    SetUnhandledExceptionFilter(onCrash);
+    // Ordinal 100 is the XInput call that also reports the Xbox button.
+    HMODULE xi = LoadLibraryW(L"xinput1_4.dll");
+    if (xi) getPad = (PadFn)(void*)GetProcAddress(xi, (LPCSTR)100);
+    if (!getPad) getPad = XInputGetState;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    suspendProc = (ProcFn)(void*)GetProcAddress(nt, "NtSuspendProcess");
+    resumeProc = (ProcFn)(void*)GetProcAddress(nt, "NtResumeProcess");
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     WNDCLASSW wc{};
     wc.hInstance = h;
