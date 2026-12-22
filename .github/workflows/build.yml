@@ -1,0 +1,21 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install compiler
+        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64
+      - name: Build
+        run: |
+          mkdir out
+          x86_64-w64-mingw32-g++ -std=c++17 -Os -s -static -municode -mwindows src/main.cpp -o out/GameOverlay.exe \
+            -ld2d1 -ldwrite -lxinput9_1_0 -lole32 -luuid -lshell32
+          cp -r addons out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GameOverlay
+          path: out/

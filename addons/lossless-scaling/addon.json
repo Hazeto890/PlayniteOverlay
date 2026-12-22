@@ -1,0 +1,9 @@
+{
+  "name": "Lossless Scaling",
+  "run": "addon.ps1",
+  "games": [],
+  "controls": [
+    { "type": "toggle", "id": "enabled", "label": "App running" },
+    { "type": "button", "id": "restart", "label": "Restart" }
+  ]
+}
