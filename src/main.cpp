@@ -98,6 +98,10 @@ static HANDLE frozen;                    // suspended game process
 static bool leaving;                     // close once all buttons are released
 static int busy;                         // addon calls still running
 static int pxW, pxH;
+static int fadeDir;                      // 1 opening, -1 closing, 0 idle
+static ULONGLONG fadeStart;
+static bool fadeRefocus, animate = true;
+static float shown = 1;                  // 0 hidden .. 1 fully open
 
 typedef DWORD(WINAPI* PadFn)(DWORD, XINPUT_STATE*);
 static PadFn getPad;
@@ -346,9 +350,12 @@ static void paint() {
     rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, .35f), &shade);
     rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, .45f), &glass);
     rt->FillRectangle(D2D1::RectF(0, 0, fullW, fullH), shade);
-    rt->FillRectangle(D2D1::RectF(0, 0, W, fullH), glass);
+    float edge = W * shown;
+    rt->FillRectangle(D2D1::RectF(0, 0, edge, fullH), glass);
     if (shade) shade->Release();
     if (glass) glass->Release();
+    rt->SetTransform(D2D1::Matrix3x2F::Translation((shown - 1) * W, 0) *
+                     D2D1::Matrix3x2F::Scale(scale, scale));
     SYSTEMTIME t; GetLocalTime(&t);
     wchar_t clock[8]; wsprintfW(clock, L"%02d:%02d", t.wHour, t.wMinute);
     draw(clock, title, white, 30, 30);
@@ -385,11 +392,14 @@ static void paint() {
         if (u) u->Release();
 }
 
-static void closeOverlay(bool refocus) {
+static void destroyOverlay(bool refocus) {
     if (!panel) return;
+    KillTimer(host, 3);
+    fadeDir = 0;
+    thaw();                              // resume before handing focus back
+    if (refocus && IsWindow(game)) SetForegroundWindow(game);
     HWND p = panel; panel = nullptr;
     leaving = false;
-    thaw();                              // resume before handing focus back
     if (backdrop) { backdrop->Release(); backdrop = nullptr; }
     if (rt) { rt->Release(); rt = nullptr; }
     if (d2d) { d2d->Release(); d2d = nullptr; }
@@ -397,7 +407,31 @@ static void closeOverlay(bool refocus) {
     DestroyWindow(p);
     generation++;
     SetTimer(host, 1, 100, nullptr);
-    if (refocus && IsWindow(game)) SetForegroundWindow(game);
+}
+
+static void startFade(int dir) {
+    fadeDir = dir;
+    fadeStart = GetTickCount64();
+    SetTimer(host, 3, 15, nullptr);
+}
+static void fadeStep() {
+    if (!panel || !fadeDir) { KillTimer(host, 3); return; }
+    float t = animate ? std::min(1.f, (GetTickCount64() - fadeStart) / 160.f) : 1.f;
+    float v = fadeDir > 0 ? t : 1 - t;
+    shown = 1 - (1 - v) * (1 - v);       // ease out
+    SetLayeredWindowAttributes(panel, 0, (BYTE)(255 * shown), LWA_ALPHA);
+    InvalidateRect(panel, nullptr, FALSE);
+    UpdateWindow(panel);
+    if (t < 1) return;
+    KillTimer(host, 3);
+    if (fadeDir < 0) destroyOverlay(fadeRefocus);
+    else fadeDir = 0;
+}
+static void closeOverlay(bool refocus) {
+    if (!panel || fadeDir < 0) return;
+    if (!refocus) { destroyOverlay(false); return; }
+    fadeRefocus = true;
+    startFade(-1);
 }
 
 static void openOverlay() {
@@ -418,7 +452,7 @@ static void openOverlay() {
     pxW = mi.rcMonitor.right - mi.rcMonitor.left;
     pxH = h;
     std::vector<DWORD> snap = snapshot(mi.rcMonitor);   // before our window covers it
-    panel = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"OvPanel", L"Overlay",
+    panel = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, L"OvPanel", L"Overlay",
                             WS_POPUP, mi.rcMonitor.left, mi.rcMonitor.top, pxW, pxH,
                             nullptr, nullptr, inst, nullptr);
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d);
@@ -433,7 +467,13 @@ static void openOverlay() {
         rt->CreateBitmap(D2D1::SizeU(BW, BH), snap.data(), BW * 4,
                          D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
                                                                   D2D1_ALPHA_MODE_IGNORE)), &backdrop);
+    animate = GetPrivateProfileIntW(L"ui", L"animate", 1, (baseDir() + L"\\settings.ini").c_str()) != 0;
+    // Paint while fully transparent, so no unpainted frame is ever visible.
+    shown = 0;
+    fadeDir = 0;
+    SetLayeredWindowAttributes(panel, 0, 0, LWA_ALPHA);
     ShowWindow(panel, SW_SHOW);
+    UpdateWindow(panel);
     // Take focus without attaching to the game's thread. If Windows refuses,
     // an empty mouse event makes us the last input source; then try again.
     if (!SetForegroundWindow(panel)) {
@@ -445,16 +485,18 @@ static void openOverlay() {
     freeze();                            // only after the focus change is done
     SetTimer(host, 1, 33, nullptr);
     for (int i = 0; i < (int)addons.size(); i++) callAddon(i, "state", false);
+    startFade(1);
 }
 
 static void redraw() { if (panel) InvalidateRect(panel, nullptr, FALSE); }
 
 static void activate() {
+    if (fadeDir < 0) return;
     Item& it = items[sel];
     if (it.kind != EXITGAME) confirmExit = false;
     switch (it.kind) {
     case RESUME: closeOverlay(true); return;
-    case QUIT: closeOverlay(true); DestroyWindow(host); return;
+    case QUIT: destroyOverlay(true); DestroyWindow(host); return;
     case EXITGAME:
         if (closing) {
             if (GetTickCount64() - closeStarted < 5000) break;
@@ -540,6 +582,7 @@ static void poll() {
 
 static LRESULT CALLBACK panelProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
+    case WM_ERASEBKGND: return 1;
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(w, &ps); paint(); EndPaint(w, &ps); return 0; }
     case WM_KEYDOWN:
         if (!panel) break;
@@ -577,7 +620,8 @@ static LRESULT CALLBACK panelProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
 static LRESULT CALLBACK hostProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
     case WM_TIMER:
-        if (wp == 2) {
+        if (wp == 3) fadeStep();
+        else if (wp == 2) {
             KillTimer(w, 2);
             DWORD pid = 0;
             GetWindowThreadProcessId(GetForegroundWindow(), &pid);
