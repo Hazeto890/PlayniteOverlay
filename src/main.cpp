@@ -641,6 +641,7 @@ static void adjust(int d) {
 static void poll() {
     static WORD last[4];
     static DWORD retry[4];
+    static bool guideAlone[4];
     static int ticks;
     ticks++;
     bool anyHeld = false;
@@ -648,7 +649,7 @@ static void poll() {
         // Querying empty slots is slow, so retry those rarely.
         if (retry[i]) { retry[i]--; continue; }
         struct { XINPUT_STATE s; DWORD spare; } st{};
-        if (getPad(i, &st.s) != ERROR_SUCCESS) { retry[i] = 40; last[i] = 0; continue; }
+        if (getPad(i, &st.s) != ERROR_SUCCESS) { retry[i] = 40; last[i] = 0; guideAlone[i] = false; continue; }
         const XINPUT_GAMEPAD& g = st.s.Gamepad;
         WORD b = g.wButtons;
         if (b) anyHeld = true;
@@ -658,7 +659,13 @@ static void poll() {
         if (g.sThumbLX > 20000) b |= XINPUT_GAMEPAD_DPAD_RIGHT;
         WORD down = b & ~last[i];
         const WORD combo = XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START;
-        bool toggle = (down & GUIDE) || ((b & combo) == combo && (down & combo));
+        // The Xbox button counts only when pressed by itself, and acts on release,
+        // so Select+Xbox and Start+Xbox stay free for Joyxoff and emulators.
+        if (down & GUIDE) guideAlone[i] = true;
+        if ((g.wButtons & GUIDE) && (g.wButtons & ~GUIDE)) guideAlone[i] = false;
+        bool guideTap = !(g.wButtons & GUIDE) && guideAlone[i];
+        if (guideTap) guideAlone[i] = false;
+        bool toggle = guideTap || ((b & combo) == combo && (down & combo));
         last[i] = b;
         if (toggle) {
             if (panel) leaving = true; else openOverlay();
